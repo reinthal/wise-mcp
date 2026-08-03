@@ -94,4 +94,14 @@ async def get_exchangerate(
 
 
 if __name__ == "__main__":
-    mcp.run()
+    # Transport defaults to streamable HTTP for remote deployment.
+    # Set MCP_TRANSPORT=stdio to run locally over stdio instead.
+    transport = os.environ.get("MCP_TRANSPORT", "http")
+    if transport == "stdio":
+        mcp.run()
+    else:
+        mcp.run(
+            transport=transport,
+            host=os.environ.get("MCP_HOST", "0.0.0.0"),
+            port=int(os.environ.get("MCP_PORT", "8000")),
+        )

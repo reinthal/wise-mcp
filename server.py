@@ -1,409 +1,360 @@
-"""FastMCP server exposing read-only Wise data for bookkeeping agents.
-
-Tools:
-    get_exchangerate  - Wise mid-market rate between two currencies at a point in time.
-    get_balances      - Current balance per currency on the Wise profile.
-    list_activities   - The activity feed (card payments, transfers, deposits, ...).
-    get_transfer      - Full detail of one transfer, incl. rate, fee and recipient.
-
-Every call is a GET; nothing here can move money. Every Wise response is
-validated against the models in models.py, and any response that is missing
-data or does not add up makes the tool fail rather than return a guess.
-
-Auth: set MCP_AUTH_TOKEN to require "Authorization: Bearer <token>" from MCP
-clients. Serving over HTTP on a non-loopback address without it is refused
-unless MCP_ALLOW_UNAUTHENTICATED=1 says something else guards the endpoint.
-
-API reference: https://docs.wise.com/api-reference
-"""
-
+import datetime as dt
 import ipaddress
-import json
 import os
-import re
-from datetime import datetime, timezone
 from decimal import Decimal
-from typing import Annotated, Any, Optional, TypeVar, Union
+from typing import Annotated
 
-import httpx
 from fastmcp import FastMCP
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
-from pydantic import BaseModel, Field, TypeAdapter, ValidationError
+from pydantic import Field
 
 from models import (
-    Activity,
     ActivityPage,
+    ActivityStatus,
     Balance,
     Balances,
     ExchangeRate,
     Money,
     Recipient,
     Transfer,
-    WiseActivityPage,
-    WiseBalance,
     WiseProfile,
     WiseQuote,
-    WiseRate,
-    WiseRecipientAccount,
     WiseTransfer,
-    display_direction,
-    parse_display_amount,
-    strip_tags,
 )
+from wise_api import TELL_THE_USER, WiseError, fetch
 
-WISE_API_BASE = os.environ.get("WISE_API_BASE", "https://api.wise.com")
-WISE_API_KEY = os.environ.get("WISE_API_KEY")
-# Optional: pin the profile. Otherwise the first BUSINESS profile is used.
-WISE_PROFILE_ID = os.environ.get("WISE_PROFILE_ID")
+PROFILE_ID = os.environ.get("WISE_PROFILE_ID")
+AUTH_TOKEN = os.environ.get("MCP_AUTH_TOKEN")
 
-# Optional: bearer token MCP clients must present. See module docstring.
-MCP_AUTH_TOKEN = os.environ.get("MCP_AUTH_TOKEN")
+UTC = dt.UTC
+NOON = dt.time(12)
+START_OF_DAY = dt.time.min
+END_OF_DAY = dt.time.max
+CLOCK_TOLERANCE = dt.timedelta(minutes=1)
+WISE_DATE_FILTER_IMPRECISION = dt.timedelta(days=1)
+EARLIEST_SINCE_WISE_ACCEPTS = dt.datetime(1970, 1, 1, tzinfo=UTC)
+LATEST_MOMENT = dt.datetime.max.replace(tzinfo=UTC)
+
+READ_ONLY = {"readOnlyHint": True}
+
+CurrencyCode = Annotated[str, Field(pattern=r"^[A-Za-z]{3}$", description="ISO 4217 code such as USD.")]
+OneRate = Annotated[list[ExchangeRate], Field(min_length=1, max_length=1)]
 
 mcp = FastMCP(
     "wise-mcp",
+    instructions=(
+        "Read-only view of one Wise profile, for bookkeeping. list_activities shows what "
+        "happened; get_transfer splits a transfer the profile sent into amount, fee and "
+        "total; get_balances shows what is held now; get_exchangerate prices a currency "
+        "pair at a past moment. Amounts are decimal strings paired with their currency. "
+        "When a tool fails, its message says what went wrong and whether changing the "
+        "arguments or retrying can help. Never replace a failed lookup with an estimate."
+    ),
     auth=(
-        StaticTokenVerifier({MCP_AUTH_TOKEN: {"client_id": "wise-mcp-client", "scopes": []}})
-        if MCP_AUTH_TOKEN
+        StaticTokenVerifier({AUTH_TOKEN: {"client_id": "wise-mcp-client", "scopes": []}})
+        if AUTH_TOKEN
         else None
     ),
 )
 
-_profile_cache: Optional[int] = None
-
-T = TypeVar("T")
-
-_DATE_PATTERN = r"^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?$"
-
-CurrencyArg = Annotated[str, Field(pattern=r"^[A-Za-z]{3}$", description="ISO code, e.g. USD")]
-DateArg = Annotated[
-    str, Field(pattern=_DATE_PATTERN, description='"2026-11-01" or an ISO datetime.')
-]
+_profile_in_use: WiseProfile | None = None
 
 
-class WiseAPIError(RuntimeError):
-    """Wise answered with an HTTP error."""
-
-    def __init__(self, message: str, status_code: int, sca_required: bool = False):
-        super().__init__(message)
-        self.status_code = status_code
-        self.sca_required = sca_required
-
-
-class WiseResponseError(RuntimeError):
-    """Wise answered, but not with the data we require."""
-
-
-async def _wise_get(path: str, params: Optional[dict[str, Any]] = None) -> Any:
-    """GET a Wise endpoint and return the decoded JSON, with Wise's error body on failure."""
-    if not WISE_API_KEY:
-        raise RuntimeError("WISE_API_KEY environment variable is not set.")
-    headers = {"Authorization": f"Bearer {WISE_API_KEY}"}
-    params = {k: v for k, v in (params or {}).items() if v is not None}
-    async with httpx.AsyncClient(timeout=30.0) as client:
-        resp = await client.get(f"{WISE_API_BASE}{path}", params=params, headers=headers)
-    if resp.status_code >= 400:
-        hint = ""
-        sca = resp.headers.get("x-2fa-approval-result") == "REJECTED"
-        if resp.status_code == 401:
-            hint = " (the API token was rejected: check WISE_API_KEY on this deployment)"
-        elif sca:
-            hint = " (endpoint requires Wise strong customer authentication)"
-        raise WiseAPIError(
-            f"Wise API {resp.status_code} for GET {path}{hint}: {resp.text[:300]}",
-            status_code=resp.status_code,
-            sca_required=sca,
+async def _profile() -> WiseProfile:
+    global _profile_in_use
+    if _profile_in_use is None:
+        visible = await fetch(
+            "/v2/profiles", list[WiseProfile], "the profiles this server's Wise API token can see"
         )
-    try:
-        # Decimal, not float: amounts keep exactly the digits Wise sent.
-        return json.loads(resp.text, parse_float=Decimal)
-    except ValueError as e:
-        raise WiseResponseError(f"Wise returned non-JSON for GET {path}: {resp.text[:200]}") from e
+        _profile_in_use = _chosen(visible)
+    return _profile_in_use
 
 
-def _validate(schema: Union[type[T], Any], data: Any, what: str) -> T:
-    """Validate raw Wise JSON against a model (or a TypeAdapter-able type)."""
-    try:
-        if isinstance(schema, type) and issubclass(schema, BaseModel):
-            return schema.model_validate(data)
-        return TypeAdapter(schema).validate_python(data)
-    except ValidationError as e:
-        raise WiseResponseError(f"Unexpected Wise response for {what}: {e}") from e
-
-
-async def _get(path: str, schema: Union[type[T], Any], params: Optional[dict[str, Any]] = None) -> T:
-    return _validate(schema, await _wise_get(path, params), f"GET {path}")
-
-
-def _require(condition: bool, message: str) -> None:
-    if not condition:
-        raise WiseResponseError(message)
-
-
-async def _profile_id() -> int:
-    """Resolve the Wise profile to use: WISE_PROFILE_ID, else the first BUSINESS profile."""
-    global _profile_cache
-    if WISE_PROFILE_ID:
-        return int(WISE_PROFILE_ID)
-    if _profile_cache is None:
-        profiles = await _get("/v2/profiles", list[WiseProfile])
-        business = [p for p in profiles if p.type == "BUSINESS"]
-        _require(bool(business), "No BUSINESS profile visible to this API token; set WISE_PROFILE_ID.")
-        _profile_cache = business[0].id
-    return _profile_cache
-
-
-def _format_time(ts: Union[str, int, float, datetime]) -> str:
-    """Normalize a timestamp into the format Wise /v1/rates expects (ISO 8601, no tz suffix)."""
-    if isinstance(ts, datetime):
-        dt = ts
-    elif isinstance(ts, (int, float)):
-        dt = datetime.fromtimestamp(ts, tz=timezone.utc)
-    elif isinstance(ts, str):
-        # Accept plain date (2026-06-26) or full ISO datetime.
-        s = ts.strip()
-        if not re.match(_DATE_PATTERN, s):
-            raise ValueError(
-                f"Unrecognised datetime {ts!r}: use a date (2026-06-26), an ISO "
-                "datetime (2026-06-26T14:53:01) or a Unix epoch in seconds."
-            )
-        if len(s) == 10:
-            s = f"{s}T12:00:00"
-        return s
+def _chosen(visible: list[WiseProfile]) -> WiseProfile:
+    if PROFILE_ID:
+        wanted = [profile for profile in visible if str(profile.id) == PROFILE_ID]
+        problem = f"WISE_PROFILE_ID={PROFILE_ID} is not one of the profiles its API token can see"
     else:
-        raise TypeError(f"Unsupported timestamp type: {type(ts)!r}")
-    return dt.strftime("%Y-%m-%dT%H:%M:%S")
+        wanted = [profile for profile in visible if profile.type == "BUSINESS"]
+        problem = (
+            f"its API token can see {len(wanted)} business profiles and WISE_PROFILE_ID "
+            "does not say which to use"
+        )
+    if len(wanted) != 1:
+        seen = ", ".join(f"{profile.id} ({profile.type})" for profile in visible) or "none"
+        raise WiseError(
+            f"This server cannot tell which Wise profile to read: {problem}. "
+            f"Profiles it can see: {seen}. {TELL_THE_USER}"
+        )
+    return wanted[0]
 
 
-def _format_instant(s: Optional[str], end_of_day: bool = False) -> Optional[str]:
-    """Turn '2026-11-01' or an ISO datetime into a UTC instant string ('...Z')."""
-    if not s:
-        return None
-    s = s.strip()
-    if len(s) == 10:
-        return f"{s}T23:59:59.999Z" if end_of_day else f"{s}T00:00:00.000Z"
-    if not (s.endswith("Z") or re.search(r"[+-]\d{2}:?\d{2}$", s)):
-        s += "Z"
-    return s
+def _moment(text: str, argument: str, time_of_whole_day: dt.time) -> dt.datetime:
+    text = text.strip()
+    try:
+        moment = dt.datetime.fromisoformat(text)
+    except ValueError:
+        raise WiseError(
+            f'{argument}="{text}" is neither a date like 2026-11-01 nor an ISO 8601 time '
+            "like 2026-11-01T14:30:00+01:00."
+        ) from None
+    if len(text) <= len("2026-11-01"):
+        moment = dt.datetime.combine(moment, time_of_whole_day)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    return moment.astimezone(UTC)
 
 
-@mcp.tool()
+def _past_moment_to_price(when: str | float) -> dt.datetime:
+    if isinstance(when, str):
+        moment = _moment(when, "datetime", NOON)
+    else:
+        try:
+            moment = dt.datetime.fromtimestamp(when, UTC)
+        except (OverflowError, OSError, ValueError):
+            raise WiseError(f"datetime={when} is not a Unix time in seconds.") from None
+    if moment > dt.datetime.now(UTC) + CLOCK_TOLERANCE:
+        raise WiseError(
+            f"datetime={when!r} is {moment:%Y-%m-%d %H:%M} UTC, which has not happened yet "
+            "(a date alone means 12:00 UTC). Wise would answer with the current rate "
+            "instead, so nothing is returned. Ask for a moment that has passed."
+        )
+    return moment
+
+
+def _for_wise_feed(moment: dt.datetime) -> str:
+    return moment.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+@mcp.tool(annotations=READ_ONLY)
 async def get_exchangerate(
-    datetime: Union[str, int, float],
-    from_currency: CurrencyArg,
-    to_currency: CurrencyArg,
+    datetime: str | int | float,
+    from_currency: CurrencyCode,
+    to_currency: CurrencyCode,
 ) -> ExchangeRate:
-    """Get the Wise mid-market exchange rate between two currencies at a point in time.
+    """Get the Wise mid-market exchange rate between two currencies at a past moment.
 
     Args:
-        datetime: When to price the rate. Accepts a plain date ("2026-06-26",
-            priced at 12:00 UTC), a full ISO timestamp ("2026-06-26T14:53:01"),
-            or a Unix epoch (seconds).
-        from_currency: Source currency ISO code, e.g. "USD".
-        to_currency: Target currency ISO code, e.g. "SEK".
-
-    Returns:
-        rate (1 from_currency = rate to_currency), source, target, and the
-        time Wise actually priced.
+        datetime: The moment to price: a date ("2026-06-26", priced at 12:00 UTC), an
+            ISO 8601 time ("2026-06-26T14:53:01+02:00", UTC when it has no offset), or a
+            Unix time in seconds as a number. It must not be in the future.
+        from_currency: The currency one unit of which is priced, e.g. "USD".
+        to_currency: The currency the price is expressed in, e.g. "SEK".
     """
     source, target = from_currency.upper(), to_currency.upper()
-    params = {"source": source, "target": target, "time": _format_time(datetime)}
-    rates = await _get("/v1/rates", list[WiseRate], params)
-    _require(bool(rates), f"No rate returned for {source}/{target} at {params['time']}.")
-    r = rates[0]
-    _require(
-        (r.source, r.target) == (source, target),
-        f"Asked Wise for {source}/{target} but got {r.source}/{r.target}.",
+    asked = _past_moment_to_price(datetime).strftime("%Y-%m-%dT%H:%M:%S+0000")
+    [rate] = await fetch(
+        "/v1/rates",
+        OneRate,
+        f"the {source}/{target} rate at {asked}",
+        meanings={
+            400: f"Wise does not price {source}/{target}; check both currency codes.",
+            404: (
+                f"Wise has no {source}/{target} rate for that moment, most likely because "
+                "it lies before the start of Wise's rate history."
+            ),
+        },
+        source=source,
+        target=target,
+        time=asked,
     )
-    return ExchangeRate(rate=float(r.rate), source=r.source, target=r.target, time=r.time)
-
-
-@mcp.tool()
-async def get_balances() -> Balances:
-    """Get the current balance of every currency held on the Wise business profile.
-
-    Returns current balances only (Wise does not expose historical balances
-    without strong customer authentication). Combine with get_exchangerate to
-    value them in SEK.
-    """
-    pid = await _profile_id()
-    raw = await _get(
-        f"/v4/profiles/{pid}/balances", list[WiseBalance], {"types": "STANDARD,SAVINGS"}
-    )
-    balances = []
-    for b in raw:
-        for part in (b.amount, b.reserved_amount, b.total_worth):
-            _require(
-                part.currency == b.currency,
-                f"Balance {b.id} is {b.currency} but reports an amount in {part.currency}.",
-            )
-        balances.append(
-            Balance(
-                balance_id=b.id,
-                currency=b.currency,
-                type=b.type,
-                name=b.name,
-                amount=b.amount.value,
-                reserved=b.reserved_amount.value,
-                total=b.total_worth.value,
-            )
+    if (rate.source, rate.target) != (source, target):
+        raise WiseError(
+            f"Wise was asked for {source}/{target} but answered with {rate.source}/"
+            f"{rate.target}, so nothing is returned. {TELL_THE_USER}"
         )
-    return Balances(profile_id=pid, balances=balances)
+    return rate
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
+async def get_balances() -> Balances:
+    """Get what the Wise profile holds right now, per currency.
+
+    Wise gives current balances only, not balances at a past date.
+    """
+    profile = await _profile()
+    balances = await fetch(
+        f"/v4/profiles/{profile.id}/balances",
+        list[Balance],
+        "the balances",
+        types="STANDARD,SAVINGS",
+    )
+    return Balances(balances=balances)
+
+
+@mcp.tool(annotations=READ_ONLY)
 async def list_activities(
-    since: Optional[DateArg] = None,
-    until: Optional[DateArg] = None,
-    status: Optional[str] = None,
+    since: str | None = None,
+    until: str | None = None,
+    status: ActivityStatus | None = None,
     limit: Annotated[int, Field(ge=1, le=100)] = 100,
-    cursor: Optional[str] = None,
+    cursor: str | None = None,
 ) -> ActivityPage:
-    """List the Wise activity feed: card payments, transfers, deposits, conversions, etc.
+    """List what happened on the Wise profile: card payments, transfers, deposits, fees.
 
-    Newest first. Use this to find what happened on the account in a period;
-    for transfers, pass resource_id to get_transfer for the exact rate and fee.
-
-    Check status before booking: cancelled and failed entries are listed too.
-    direction is a display hint ("in" only when Wise marks the amount as
-    incoming), so cancelled entries and moves between own balances show "out".
-    amount is None when Wise gives no plain amount; the raw text is always in
-    primary_amount_text.
+    Entries come roughly newest first. Keep calling with next_cursor until it is null;
+    a page can hold fewer entries than limit, even none.
 
     Args:
-        since: Start of period, "2026-11-01" or ISO datetime (UTC). Inclusive.
-        until: End of period, "2026-11-30" (whole day included) or ISO datetime.
-        status: Optional filter, e.g. "COMPLETED", "PENDING", "CANCELLED".
-        limit: Page size, 1-100.
-        cursor: next_cursor from a previous call, to fetch the next page.
+        since: Only entries created at or after this: a date ("2026-11-01", from 00:00
+            UTC) or an ISO 8601 time (UTC when it has no offset).
+        until: Only entries created at or before this: a date ("2026-11-30", through the
+            end of that day in UTC) or an ISO 8601 time.
+        status: Only entries in this state.
+        limit: Entries Wise is asked for per page.
+        cursor: next_cursor of the previous page. Keep the other arguments unchanged.
     """
-    pid = await _profile_id()
-    params = {
-        "since": _format_instant(since),
-        "until": _format_instant(until, end_of_day=True),
-        "status": status,
-        "size": limit,
-        "nextCursor": cursor,
-    }
-    page = await _get(f"/v1/profiles/{pid}/activities", WiseActivityPage, params)
-    activities = []
-    for a in page.activities:
-        amount = parse_display_amount(a.primary_amount)
-        activities.append(
-            Activity(
-                id=a.id,
-                type=a.type,
-                resource_type=a.resource.type,
-                resource_id=a.resource.id,
-                title=strip_tags(a.title),
-                description=strip_tags(a.description),
-                status=a.status,
-                created=a.created_on,
-                updated=a.updated_on,
-                direction=display_direction(a.primary_amount, amount),
-                amount=amount,
-                secondary=parse_display_amount(a.secondary_amount),
-                primary_amount_text=strip_tags(a.primary_amount),
-                secondary_amount_text=strip_tags(a.secondary_amount) or None,
+    first = _moment(since, "since", START_OF_DAY) if since else None
+    last = _moment(until, "until", END_OF_DAY) if until else None
+    profile = await _profile()
+    page = await fetch(
+        f"/v1/profiles/{profile.id}/activities",
+        ActivityPage,
+        "the activity feed",
+        meanings={
+            400: (
+                "Wise rejected the request. A cursor must be the next_cursor of the "
+                "previous page, used with the same other arguments."
             )
-        )
-    return ActivityPage(
-        profile_id=pid,
-        activities=activities,
-        next_cursor=page.cursor if activities else None,
+        },
+        since=first and _for_wise_feed(_widened_start(first)),
+        until=last and _for_wise_feed(_widened_end(last)),
+        status=status,
+        size=limit,
+        nextCursor=cursor,
     )
+    in_period = [
+        activity
+        for activity in page.activities
+        if (first is None or first <= activity.created)
+        and (last is None or activity.created <= last)
+    ]
+    return page.model_copy(update={"activities": in_period})
 
 
-@mcp.tool()
+def _widened_start(first: dt.datetime) -> dt.datetime:
+    imprecision = WISE_DATE_FILTER_IMPRECISION
+    return max(first, EARLIEST_SINCE_WISE_ACCEPTS + imprecision) - imprecision
+
+
+def _widened_end(last: dt.datetime) -> dt.datetime:
+    imprecision = WISE_DATE_FILTER_IMPRECISION
+    return min(last, LATEST_MOMENT - imprecision) + imprecision
+
+
+@mcp.tool(annotations=READ_ONLY)
 async def get_transfer(
     transfer_id: Annotated[int, Field(gt=0)],
-    expected_total_debited: Optional[Annotated[Decimal, Field(gt=0)]] = None,
+    total_paid: Annotated[Decimal, Field(gt=0)] | None = None,
 ) -> Transfer:
-    """Get full detail of one Wise transfer: amounts, applied rate, fee and recipient.
+    """Break one transfer the profile sent into amount, fee, total, rate and recipient.
 
-    Works for transfers this account sent. Incoming payments from other Wise
-    accounts (activity direction "in") are not readable and raise an error.
+    Wise records the fees it quoted for each way of paying, not which one applied. The
+    fee is returned only when it is certain: when every quoted fee that adds up to the
+    transfer is the same, or when total_paid singles one out. Otherwise the call fails
+    and says what to pass.
+
+    Incoming payments cannot be broken down, because their details belong to the
+    sender: book those from the activity.
 
     Args:
-        transfer_id: The transfer id (resource_id of a TRANSFER activity).
-        expected_total_debited: The source-currency amount the transfer's
-            activity shows leaving the balance (its secondary amount for a
-            cross-currency transfer, otherwise its amount). Pass it whenever
-            you have it: the call then fails unless source_amount + fee equals
-            it, which catches a fee taken from the wrong payment option.
-
-    Returns:
-        source_amount is what was converted (excluding fee), fee is in the
-        source currency, total_debited = source_amount + fee is what left the
-        balance, rate is Wise's applied rate. If fee_source is
-        "preferred_pay_in" and fee_verified is false, the fee is unconfirmed:
-        do not book it without checking it against the activity.
+        transfer_id: resource_id of an activity whose resource_type is TRANSFER.
+        total_paid: What the transfer cost in its source currency, fee included, as
+            shown on its activity: the activity's secondary_amount when it has one,
+            otherwise its amount. Pass it whenever you have the activity.
     """
-    pid = await _profile_id()
-    try:
-        t = await _get(f"/v1/transfers/{transfer_id}", WiseTransfer)
-    except WiseAPIError as e:
-        if e.status_code == 403 and not e.sca_required:
-            raise WiseAPIError(
-                f"Wise refused to show transfer {transfer_id} to this token (403). The "
-                "usual cause is an incoming payment sent from another Wise account, "
-                "which belongs to the sender; if that is what this is, book it from "
-                f"the activity's amount instead. Original error: {e}",
-                status_code=e.status_code,
-            ) from e
-        raise
-    _require(t.id == transfer_id, f"Asked for transfer {transfer_id}, Wise returned {t.id}.")
-
-    quote = await _get(f"/v3/profiles/{pid}/quotes/{t.quote_uuid}", WiseQuote)
-    _require(
-        (quote.source_currency, quote.target_currency) == (t.source_currency, t.target_currency),
-        f"Transfer {t.id} is {t.source_currency}->{t.target_currency} but its quote is "
-        f"{quote.source_currency}->{quote.target_currency}.",
+    profile = await _profile()
+    transfer = await fetch(
+        f"/v1/transfers/{transfer_id}",
+        WiseTransfer,
+        f"transfer {transfer_id}",
+        meanings={
+            403: (
+                "The transfer belongs to another Wise customer, so it is an incoming "
+                "payment whose breakdown only its sender can see. Book it from the "
+                "amount on its activity instead."
+            ),
+            404: (
+                "No transfer with that id belongs to this Wise user. Use the resource_id "
+                "of an activity whose resource_type is TRANSFER."
+            ),
+        },
     )
-    try:
-        fee, fee_source = quote.applied_fee()
-    except ValueError as e:
-        raise WiseResponseError(f"Transfer {t.id}: {e}") from e
-    total_debited = t.source_value + fee
-    if expected_total_debited is not None:
-        _require(
-            total_debited == expected_total_debited,
-            f"Transfer {t.id}: the quote's fee ({fee} {t.source_currency}, picked by "
-            f"{fee_source}) gives a total of {total_debited}, not the expected "
-            f"{expected_total_debited}. The quote fee is not the fee that was charged. "
-            f"source_amount is {t.source_value} {t.source_currency}; if the expected total "
-            "is what the activity shows leaving the balance, the fee is the difference.",
+    if not transfer.sent_by(profile):
+        raise WiseError(
+            f"Transfer {transfer_id} was sent by another profile of the same Wise user, so "
+            "for this profile it is an incoming payment: its fee and source amount were "
+            "paid by the sender. Book it from the amount on its activity instead."
         )
-
-    # The recipient is descriptive only; failing to read it must not hide the amounts.
-    recipient, recipient_error = None, None
-    try:
-        acc = await _get(f"/v2/accounts/{t.target_account}", WiseRecipientAccount)
-        recipient = Recipient(
-            name=acc.name.full_name,
-            currency=acc.currency,
-            type=acc.type,
-            own_account=acc.owned_by_customer,
-        )
-    except (WiseAPIError, WiseResponseError) as e:
-        recipient_error = str(e)
-
+    quote = await fetch(
+        f"/v3/profiles/{profile.id}/quotes/{transfer.quote_uuid}",
+        WiseQuote,
+        f"the quote behind transfer {transfer_id}",
+    )
+    fee = _certain_fee(transfer, quote, total_paid)
+    recipient, recipient_error = await _recipient(transfer)
     return Transfer(
-        id=t.id,
-        status=t.status,
-        created=t.created,
-        reference=(t.reference or None),
-        source_currency=t.source_currency,
-        source_amount=t.source_value,
-        target_currency=t.target_currency,
-        target_amount=t.target_value,
-        rate=t.rate,
-        fee=Money(value=fee, currency=t.source_currency),
-        fee_source=fee_source,
-        fee_verified=expected_total_debited is not None,
-        total_debited=total_debited,
+        id=transfer.id,
+        status=transfer.status,
+        created=transfer.created,
+        reference=transfer.reference or None,
+        source_amount=transfer.in_source_currency(transfer.source_value),
+        target_amount=Money(value=transfer.target_value, currency=transfer.target_currency),
+        rate=transfer.rate,
+        fee=transfer.in_source_currency(fee),
+        total_paid=transfer.in_source_currency(transfer.source_value + fee),
         recipient=recipient,
         recipient_error=recipient_error,
     )
+
+
+def _certain_fee(transfer: WiseTransfer, quote: WiseQuote, total_paid: Decimal | None) -> Decimal:
+    quoted = quote.fees_that_add_up_to(transfer)
+    fitting = {
+        fee for fee in quoted if total_paid is None or transfer.source_value + fee == total_paid
+    }
+    if len(fitting) == 1:
+        return next(iter(fitting))
+
+    currency = transfer.source_currency
+    totals = ", ".join(format(transfer.source_value + fee, "f") for fee in sorted(quoted))
+    if not quoted:
+        problem = (
+            "none of the fees Wise quoted for it adds up to its amounts, so its fee cannot "
+            f"be determined. Do not estimate it. {TELL_THE_USER}"
+        )
+    elif total_paid is None:
+        problem = (
+            f"Wise quoted {len(quoted)} different fees for it, one per way of paying, and "
+            "does not record which applied. Call again with total_paid: the "
+            f"{currency} amount, fee included, shown on the transfer's activity (its "
+            f"secondary_amount when it has one). It should be one of: {totals}."
+        )
+    else:
+        problem = (
+            f"total_paid={format(total_paid, 'f')} does not fit: with the fees Wise quoted "
+            f"for it, the total would be one of: {totals}. Pass the {currency} amount "
+            "shown on the transfer's activity. If that is none of these, do not estimate "
+            "the fee; tell the user."
+        )
+    raise WiseError(
+        f"Transfer {transfer.id} ({transfer.status}) sent {format(transfer.source_value, 'f')} "
+        f"{currency} before fees, but {problem}"
+    )
+
+
+async def _recipient(transfer: WiseTransfer) -> tuple[Recipient | None, str | None]:
+    if transfer.target_account is None:
+        return None, "Wise lists no recipient account for this transfer."
+    try:
+        recipient = await fetch(
+            f"/v2/accounts/{transfer.target_account}",
+            Recipient,
+            f"the recipient of transfer {transfer.id}",
+        )
+    except WiseError as error:
+        return None, str(error)
+    return recipient, None
 
 
 def _is_loopback(host: str) -> bool:
@@ -415,30 +366,25 @@ def _is_loopback(host: str) -> bool:
         return False
 
 
-def _check_exposure(host: str) -> None:
-    """Refuse to serve account data on a reachable address with no auth configured."""
-    if mcp.auth is not None or _is_loopback(host):
-        return
-    if os.environ.get("MCP_ALLOW_UNAUTHENTICATED") == "1":
-        return
-    raise SystemExit(
-        f"Refusing to serve Wise account data on {host} without authentication. Set "
-        "MCP_AUTH_TOKEN to require a bearer token, bind MCP_HOST to 127.0.0.1, or set "
-        "MCP_ALLOW_UNAUTHENTICATED=1 if a gateway in front of this server handles auth."
-    )
+def _refuse_to_expose_account_data(host: str) -> None:
+    protected = mcp.auth is not None or os.environ.get("MCP_ALLOW_UNAUTHENTICATED") == "1"
+    if not protected and not _is_loopback(host):
+        raise SystemExit(
+            f"Refusing to serve Wise account data on {host} without authentication. Set "
+            "MCP_AUTH_TOKEN to require a bearer token, bind MCP_HOST to 127.0.0.1, or set "
+            "MCP_ALLOW_UNAUTHENTICATED=1 if a gateway in front of this server handles auth."
+        )
 
 
-if __name__ == "__main__":
-    # Transport defaults to streamable HTTP for remote deployment.
-    # Set MCP_TRANSPORT=stdio to run locally over stdio instead.
+def main() -> None:
     transport = os.environ.get("MCP_TRANSPORT", "http")
     if transport == "stdio":
         mcp.run()
-    else:
-        host = os.environ.get("MCP_HOST", "0.0.0.0")
-        _check_exposure(host)
-        mcp.run(
-            transport=transport,
-            host=host,
-            port=int(os.environ.get("MCP_PORT", "8000")),
-        )
+        return
+    host = os.environ.get("MCP_HOST", "0.0.0.0")
+    _refuse_to_expose_account_data(host)
+    mcp.run(transport=transport, host=host, port=int(os.environ.get("MCP_PORT", "8000")))
+
+
+if __name__ == "__main__":
+    main()

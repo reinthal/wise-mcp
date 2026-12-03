@@ -1,7 +1,7 @@
 [project]
 name = "wise-mcp"
 version = "0.1.0"
-description = "Add your description here"
+description = "Read-only MCP server for Wise: rates, balances, activity and transfers"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [

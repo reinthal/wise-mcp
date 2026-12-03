@@ -19,7 +19,6 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
-    NonNegativeInt,
     PositiveInt,
 )
 
@@ -30,6 +29,7 @@ from pydantic import (
 Currency = Annotated[str, Field(pattern=r"^[A-Z]{3}$", description="ISO 4217 code, e.g. USD")]
 Amount = Annotated[Decimal, Field(allow_inf_nan=False)]
 NonNegativeAmount = Annotated[Decimal, Field(ge=0, allow_inf_nan=False)]
+FeeSource = Literal["pay_in", "preferred_pay_in", "all_options_agree"]
 PositiveRate = Annotated[Decimal, Field(gt=0, allow_inf_nan=False)]
 
 
@@ -109,7 +109,8 @@ class WiseActivity(WiseModel):
     resource: WiseActivityResource
     title: str
     description: Optional[str] = None
-    primary_amount: str = Field(alias="primaryAmount", min_length=1)
+    # Display strings. Not every activity carries an amount (e.g. card orders).
+    primary_amount: Optional[str] = Field(default=None, alias="primaryAmount")
     secondary_amount: Optional[str] = Field(default=None, alias="secondaryAmount")
     status: str = Field(min_length=1)
     created_on: AwareDatetime = Field(alias="createdOn")
@@ -158,31 +159,35 @@ class WiseQuote(WiseModel):
     pay_out: str = Field(alias="payOut", min_length=1)
     payment_options: list[WiseQuotePaymentOption] = Field(alias="paymentOptions", min_length=1)
 
-    def applied_fee(self) -> Decimal:
-        """The fee for the pay-in/pay-out actually used. Raises if it cannot be pinned down.
+    def applied_fee(self) -> tuple[Decimal, FeeSource]:
+        """The fee for the pay-in/pay-out used, and how it was determined.
 
         A quote lists ~30 payment options with very different fees, so picking
-        the wrong one silently would book a wrong fee.
+        the wrong one silently would book a wrong fee. Raises if no single
+        option can be pinned down. "preferred_pay_in" is the weakest basis: it
+        is what was asked for when the quote was created, which is not
+        necessarily how the transfer ended up being funded.
         """
         options = [
             o for o in self.payment_options if o.pay_out == self.pay_out and not o.disabled
         ]
         pay_in = self.pay_in or self.preferred_pay_in
         if pay_in:
+            source: FeeSource = "pay_in" if self.pay_in else "preferred_pay_in"
             matches = [o for o in options if o.pay_in == pay_in]
             if len(matches) != 1:
                 raise ValueError(
                     f"Expected exactly one {pay_in}->{self.pay_out} payment option on the "
                     f"quote, found {len(matches)}."
                 )
-            return matches[0].fee.total
+            return matches[0].fee.total, source
         fees = {o.fee.total for o in options}
         if len(fees) != 1:
             raise ValueError(
                 f"Quote does not say how the transfer was paid in, and the "
                 f"{self.pay_out} options disagree on the fee ({sorted(fees)})."
             )
-        return fees.pop()
+        return fees.pop(), "all_options_agree"
 
 
 class WiseAccountName(WiseModel):
@@ -204,7 +209,10 @@ class WiseRecipientAccount(WiseModel):
 
 
 class ExchangeRate(ToolModel):
-    rate: PositiveRate = Field(description="Mid-market rate: 1 source = rate target.")
+    # A JSON number, as this tool has always returned (it predates the others).
+    rate: float = Field(
+        gt=0, allow_inf_nan=False, description="Mid-market rate: 1 source = rate target."
+    )
     source: Currency
     target: Currency
     time: AwareDatetime = Field(description="Timestamp Wise actually priced.")
@@ -238,13 +246,24 @@ class Activity(ToolModel):
     created: AwareDatetime
     updated: Optional[AwareDatetime]
     direction: Optional[Literal["in", "out"]] = Field(
-        description="None only for zero-amount entries such as card checks."
+        description=(
+            '"in" if Wise marks the amount as incoming, otherwise "out". This is a '
+            "display hint, not a ledger fact: cancelled or failed entries (see status) "
+            'and moves between own balances (e.g. INTERBALANCE) also show as "out". '
+            "None for zero-amount entries such as card checks, or when amount is None."
+        )
     )
-    amount: Money = Field(description="Parsed primary amount, unsigned.")
+    amount: Optional[Money] = Field(
+        description=(
+            "Parsed primary amount, unsigned. None if the activity has no amount or "
+            "Wise's text is not a plain amount; see primary_amount_text."
+        )
+    )
     secondary: Optional[Money] = Field(
         description=(
             "Cross-currency TRANSFER: what left the balance incl. fee. "
-            "BALANCE_DEPOSIT: gross before Wise's fee. Otherwise usually None."
+            "BALANCE_DEPOSIT: gross before Wise's fee. Otherwise usually None. "
+            "Also None if the text is not a plain amount; see secondary_amount_text."
         )
     )
     primary_amount_text: str
@@ -275,8 +294,21 @@ class Transfer(ToolModel):
     target_amount: NonNegativeAmount
     rate: PositiveRate = Field(description="Wise's applied rate.")
     fee: Money = Field(description="In source currency.")
+    fee_source: FeeSource = Field(
+        description=(
+            "How the fee was picked from the quote's payment options. "
+            '"preferred_pay_in" is not certain to be how the transfer was funded: '
+            "only trust the fee then if fee_verified is true."
+        )
+    )
+    fee_verified: bool = Field(
+        description="True if total_debited matched the expected_total_debited you passed."
+    )
     total_debited: NonNegativeAmount = Field(description="source_amount + fee.")
-    recipient: Recipient
+    recipient: Optional[Recipient] = Field(
+        description="None if Wise would not return the recipient; see recipient_error."
+    )
+    recipient_error: Optional[str]
 
 
 # --------------------------------------------------------------------------
@@ -291,28 +323,26 @@ def strip_tags(text: Optional[str]) -> str:
     return _TAG_RE.sub("", text or "").strip()
 
 
-def parse_display_amount(text: str) -> Money:
-    """Parse '1,005.80 USD' or '<positive>+ 500 EUR</positive>'. Raises on anything else."""
-    clean = strip_tags(text)
-    m = _AMOUNT_RE.match(clean)
+def parse_display_amount(text: Optional[str]) -> Optional[Money]:
+    """Parse '1,005.80 USD' or '<positive>+ 500 EUR</positive>'.
+
+    Returns None for anything that is not exactly one plain amount (no amount,
+    'Free', a currency list like 'USD, SEK', an unknown number format). The
+    caller keeps the raw text, so nothing is guessed and nothing is lost.
+    """
+    m = _AMOUNT_RE.match(strip_tags(text))
     if not m:
-        raise ValueError(f"Unrecognised Wise amount format: {text!r}")
+        return None
     num, cur = m.groups()
     return Money(value=Decimal(num.replace(",", "")), currency=cur)
 
 
-def parse_optional_display_amount(text: Optional[str]) -> Optional[Money]:
-    """Secondary amounts may be a list of currencies ('USD, SEK') rather than an amount."""
-    clean = strip_tags(text)
-    if not clean or not re.search(r"\d", clean):
-        return None
-    return parse_display_amount(clean)
-
-
-def display_direction(text: str, amount: Money) -> Optional[Literal["in", "out"]]:
+def display_direction(
+    text: Optional[str], amount: Optional[Money]
+) -> Optional[Literal["in", "out"]]:
     """Wise wraps incoming money in <positive> and prefixes '+'."""
-    if "<positive>" in text or strip_tags(text).startswith("+"):
-        return "in"
-    if amount.value == 0:
+    if amount is None or amount.value == 0:
         return None
+    if "<positive>" in (text or "") or strip_tags(text).startswith("+"):
+        return "in"
     return "out"

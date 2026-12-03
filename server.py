@@ -10,16 +10,24 @@ Every call is a GET; nothing here can move money. Every Wise response is
 validated against the models in models.py, and any response that is missing
 data or does not add up makes the tool fail rather than return a guess.
 
+Auth: set MCP_AUTH_TOKEN to require "Authorization: Bearer <token>" from MCP
+clients. Serving over HTTP on a non-loopback address without it is refused
+unless MCP_ALLOW_UNAUTHENTICATED=1 says something else guards the endpoint.
+
 API reference: https://docs.wise.com/api-reference
 """
 
+import ipaddress
+import json
 import os
 import re
 from datetime import datetime, timezone
+from decimal import Decimal
 from typing import Annotated, Any, Optional, TypeVar, Union
 
 import httpx
 from fastmcp import FastMCP
+from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
 from models import (
@@ -40,7 +48,6 @@ from models import (
     WiseTransfer,
     display_direction,
     parse_display_amount,
-    parse_optional_display_amount,
     strip_tags,
 )
 
@@ -49,24 +56,37 @@ WISE_API_KEY = os.environ.get("WISE_API_KEY")
 # Optional: pin the profile. Otherwise the first BUSINESS profile is used.
 WISE_PROFILE_ID = os.environ.get("WISE_PROFILE_ID")
 
-mcp = FastMCP("wise-mcp")
+# Optional: bearer token MCP clients must present. See module docstring.
+MCP_AUTH_TOKEN = os.environ.get("MCP_AUTH_TOKEN")
+
+mcp = FastMCP(
+    "wise-mcp",
+    auth=(
+        StaticTokenVerifier({MCP_AUTH_TOKEN: {"client_id": "wise-mcp-client", "scopes": []}})
+        if MCP_AUTH_TOKEN
+        else None
+    ),
+)
 
 _profile_cache: Optional[int] = None
 
 T = TypeVar("T")
 
+_DATE_PATTERN = r"^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?$"
+
 CurrencyArg = Annotated[str, Field(pattern=r"^[A-Za-z]{3}$", description="ISO code, e.g. USD")]
 DateArg = Annotated[
-    str,
-    Field(
-        pattern=r"^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?$",
-        description='"2026-11-01" or an ISO datetime.',
-    ),
+    str, Field(pattern=_DATE_PATTERN, description='"2026-11-01" or an ISO datetime.')
 ]
 
 
 class WiseAPIError(RuntimeError):
     """Wise answered with an HTTP error."""
+
+    def __init__(self, message: str, status_code: int, sca_required: bool = False):
+        super().__init__(message)
+        self.status_code = status_code
+        self.sca_required = sca_required
 
 
 class WiseResponseError(RuntimeError):
@@ -83,15 +103,19 @@ async def _wise_get(path: str, params: Optional[dict[str, Any]] = None) -> Any:
         resp = await client.get(f"{WISE_API_BASE}{path}", params=params, headers=headers)
     if resp.status_code >= 400:
         hint = ""
+        sca = resp.headers.get("x-2fa-approval-result") == "REJECTED"
         if resp.status_code == 401:
             hint = " (the API token was rejected: check WISE_API_KEY on this deployment)"
-        elif resp.headers.get("x-2fa-approval-result") == "REJECTED":
+        elif sca:
             hint = " (endpoint requires Wise strong customer authentication)"
         raise WiseAPIError(
-            f"Wise API {resp.status_code} for GET {path}{hint}: {resp.text[:300]}"
+            f"Wise API {resp.status_code} for GET {path}{hint}: {resp.text[:300]}",
+            status_code=resp.status_code,
+            sca_required=sca,
         )
     try:
-        return resp.json()
+        # Decimal, not float: amounts keep exactly the digits Wise sent.
+        return json.loads(resp.text, parse_float=Decimal)
     except ValueError as e:
         raise WiseResponseError(f"Wise returned non-JSON for GET {path}: {resp.text[:200]}") from e
 
@@ -137,7 +161,12 @@ def _format_time(ts: Union[str, int, float, datetime]) -> str:
     elif isinstance(ts, str):
         # Accept plain date (2026-06-26) or full ISO datetime.
         s = ts.strip()
-        if len(s) == 10 and s.count("-") == 2:
+        if not re.match(_DATE_PATTERN, s):
+            raise ValueError(
+                f"Unrecognised datetime {ts!r}: use a date (2026-06-26), an ISO "
+                "datetime (2026-06-26T14:53:01) or a Unix epoch in seconds."
+            )
+        if len(s) == 10:
             s = f"{s}T12:00:00"
         return s
     else:
@@ -185,7 +214,7 @@ async def get_exchangerate(
         (r.source, r.target) == (source, target),
         f"Asked Wise for {source}/{target} but got {r.source}/{r.target}.",
     )
-    return ExchangeRate(rate=r.rate, source=r.source, target=r.target, time=r.time)
+    return ExchangeRate(rate=float(r.rate), source=r.source, target=r.target, time=r.time)
 
 
 @mcp.tool()
@@ -234,6 +263,12 @@ async def list_activities(
     Newest first. Use this to find what happened on the account in a period;
     for transfers, pass resource_id to get_transfer for the exact rate and fee.
 
+    Check status before booking: cancelled and failed entries are listed too.
+    direction is a display hint ("in" only when Wise marks the amount as
+    incoming), so cancelled entries and moves between own balances show "out".
+    amount is None when Wise gives no plain amount; the raw text is always in
+    primary_amount_text.
+
     Args:
         since: Start of period, "2026-11-01" or ISO datetime (UTC). Inclusive.
         until: End of period, "2026-11-30" (whole day included) or ISO datetime.
@@ -252,11 +287,7 @@ async def list_activities(
     page = await _get(f"/v1/profiles/{pid}/activities", WiseActivityPage, params)
     activities = []
     for a in page.activities:
-        try:
-            amount = parse_display_amount(a.primary_amount)
-            secondary = parse_optional_display_amount(a.secondary_amount)
-        except ValueError as e:
-            raise WiseResponseError(f"Activity {a.id} ({a.type}): {e}") from e
+        amount = parse_display_amount(a.primary_amount)
         activities.append(
             Activity(
                 id=a.id,
@@ -270,7 +301,7 @@ async def list_activities(
                 updated=a.updated_on,
                 direction=display_direction(a.primary_amount, amount),
                 amount=amount,
-                secondary=secondary,
+                secondary=parse_display_amount(a.secondary_amount),
                 primary_amount_text=strip_tags(a.primary_amount),
                 secondary_amount_text=strip_tags(a.secondary_amount) or None,
             )
@@ -283,7 +314,10 @@ async def list_activities(
 
 
 @mcp.tool()
-async def get_transfer(transfer_id: Annotated[int, Field(gt=0)]) -> Transfer:
+async def get_transfer(
+    transfer_id: Annotated[int, Field(gt=0)],
+    expected_total_debited: Optional[Annotated[Decimal, Field(gt=0)]] = None,
+) -> Transfer:
     """Get full detail of one Wise transfer: amounts, applied rate, fee and recipient.
 
     Works for transfers this account sent. Incoming payments from other Wise
@@ -291,21 +325,30 @@ async def get_transfer(transfer_id: Annotated[int, Field(gt=0)]) -> Transfer:
 
     Args:
         transfer_id: The transfer id (resource_id of a TRANSFER activity).
+        expected_total_debited: The source-currency amount the transfer's
+            activity shows leaving the balance (its secondary amount for a
+            cross-currency transfer, otherwise its amount). Pass it whenever
+            you have it: the call then fails unless source_amount + fee equals
+            it, which catches a fee taken from the wrong payment option.
 
     Returns:
         source_amount is what was converted (excluding fee), fee is in the
         source currency, total_debited = source_amount + fee is what left the
-        balance, rate is Wise's applied rate.
+        balance, rate is Wise's applied rate. If fee_source is
+        "preferred_pay_in" and fee_verified is false, the fee is unconfirmed:
+        do not book it without checking it against the activity.
     """
     pid = await _profile_id()
     try:
         t = await _get(f"/v1/transfers/{transfer_id}", WiseTransfer)
     except WiseAPIError as e:
-        if " 403 " in str(e):
+        if e.status_code == 403 and not e.sca_required:
             raise WiseAPIError(
-                f"Transfer {transfer_id} is not readable with this token. Incoming "
-                "payments sent from another Wise account belong to the sender; book "
-                "those from the activity's amount instead."
+                f"Wise refused to show transfer {transfer_id} to this token (403). The "
+                "usual cause is an incoming payment sent from another Wise account, "
+                "which belongs to the sender; if that is what this is, book it from "
+                f"the activity's amount instead. Original error: {e}",
+                status_code=e.status_code,
             ) from e
         raise
     _require(t.id == transfer_id, f"Asked for transfer {transfer_id}, Wise returned {t.id}.")
@@ -317,11 +360,32 @@ async def get_transfer(transfer_id: Annotated[int, Field(gt=0)]) -> Transfer:
         f"{quote.source_currency}->{quote.target_currency}.",
     )
     try:
-        fee = quote.applied_fee()
+        fee, fee_source = quote.applied_fee()
     except ValueError as e:
         raise WiseResponseError(f"Transfer {t.id}: {e}") from e
+    total_debited = t.source_value + fee
+    if expected_total_debited is not None:
+        _require(
+            total_debited == expected_total_debited,
+            f"Transfer {t.id}: the quote's fee ({fee} {t.source_currency}, picked by "
+            f"{fee_source}) gives a total of {total_debited}, not the expected "
+            f"{expected_total_debited}. The quote fee is not the fee that was charged. "
+            f"source_amount is {t.source_value} {t.source_currency}; if the expected total "
+            "is what the activity shows leaving the balance, the fee is the difference.",
+        )
 
-    acc = await _get(f"/v2/accounts/{t.target_account}", WiseRecipientAccount)
+    # The recipient is descriptive only; failing to read it must not hide the amounts.
+    recipient, recipient_error = None, None
+    try:
+        acc = await _get(f"/v2/accounts/{t.target_account}", WiseRecipientAccount)
+        recipient = Recipient(
+            name=acc.name.full_name,
+            currency=acc.currency,
+            type=acc.type,
+            own_account=acc.owned_by_customer,
+        )
+    except (WiseAPIError, WiseResponseError) as e:
+        recipient_error = str(e)
 
     return Transfer(
         id=t.id,
@@ -334,13 +398,33 @@ async def get_transfer(transfer_id: Annotated[int, Field(gt=0)]) -> Transfer:
         target_amount=t.target_value,
         rate=t.rate,
         fee=Money(value=fee, currency=t.source_currency),
-        total_debited=t.source_value + fee,
-        recipient=Recipient(
-            name=acc.name.full_name,
-            currency=acc.currency,
-            type=acc.type,
-            own_account=acc.owned_by_customer,
-        ),
+        fee_source=fee_source,
+        fee_verified=expected_total_debited is not None,
+        total_debited=total_debited,
+        recipient=recipient,
+        recipient_error=recipient_error,
+    )
+
+
+def _is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _check_exposure(host: str) -> None:
+    """Refuse to serve account data on a reachable address with no auth configured."""
+    if mcp.auth is not None or _is_loopback(host):
+        return
+    if os.environ.get("MCP_ALLOW_UNAUTHENTICATED") == "1":
+        return
+    raise SystemExit(
+        f"Refusing to serve Wise account data on {host} without authentication. Set "
+        "MCP_AUTH_TOKEN to require a bearer token, bind MCP_HOST to 127.0.0.1, or set "
+        "MCP_ALLOW_UNAUTHENTICATED=1 if a gateway in front of this server handles auth."
     )
 
 
@@ -351,8 +435,10 @@ if __name__ == "__main__":
     if transport == "stdio":
         mcp.run()
     else:
+        host = os.environ.get("MCP_HOST", "0.0.0.0")
+        _check_exposure(host)
         mcp.run(
             transport=transport,
-            host=os.environ.get("MCP_HOST", "0.0.0.0"),
+            host=host,
             port=int(os.environ.get("MCP_PORT", "8000")),
         )
